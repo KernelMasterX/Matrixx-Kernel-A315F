@@ -9,12 +9,13 @@ env:
   CROSS_COMPILE: /opt/a64/bin/aarch64-linux-gnu-
   CROSS_COMPILE_ARM32: arm-linux-gnueabi-
   DEFCONFIG: a31_defconfig
-  # Repo'nun kendi araci (Samsung/MTK kodu bununla ayarli). Ubuntu clang'i (14+) DWARF5 uretip uyari seli yapiyor.
   CLANG_BIN: ${{ github.workspace }}/toolchain/clang/host/linux-x86/clang-r383902/bin/clang
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - name: Maximize Build Space
         uses: easimon/maximize-build-space@v10
@@ -30,7 +31,8 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Dependencies
         run: |
@@ -39,12 +41,6 @@ jobs:
             libncurses5-dev libssl-dev libelf-dev zlib1g-dev lz4 xz-utils python3 \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi g++-arm-linux-gnueabi
-
-          # Makefile clang'a --prefix=$(dirname $(which $(CROSS_COMPILE)elfedit)) veriyor ve
-          # -no-integrated-as zorluyor. Ubuntu'da bu /usr/bin oluyor, yani clang x86 'as' calistirip
-          # "unrecognized option -EL" hatasi aliyor. Cozum: aarch64 binutils'i ayri bir klasore
-          # hem prefix'li hem prefix'siz adlarla koy ve CROSS_COMPILE'i mutlak yol yap.
-          # (PATH'e eklenmiyor, boylece host gcc etkilenmez.)
           sudo mkdir -p /opt/a64/bin
           for t in as ld ld.bfd ld.gold ar nm strip objcopy objdump readelf elfedit ranlib gcc cpp; do
             src="$(command -v aarch64-linux-gnu-$t || true)"
@@ -56,7 +52,6 @@ jobs:
 
       - name: Fix old-kernel vs modern host toolchain
         run: |
-          # GCC 10+ ile 4.14 dtc: "multiple definition of yylloc" hatasi
           for f in scripts/dtc/dtc-lexer.lex.c_shipped scripts/dtc/dtc-lexer.lex.c; do
             [ -f "$f" ] && sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/' "$f"
           done
@@ -65,20 +60,15 @@ jobs:
       - name: Integrate KernelSU-Next
         run: |
           rm -rf drivers/kernelsu
-          # Yonetici uygulamasi v3.4.2 UAPI 5 konusuyor; legacy'nin ucu (UAPI 6) uyumsuz oldugu icin
-          # UAPI 5'in son commit'ine sabitliyoruz (14 Ekim, "port from dev 3.4.2").
           KSU_REF=e3292239f3b8384cc52bdc6f23995d643271a7ce
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "$KSU_REF"
-
           test -e drivers/kernelsu || { echo "::error::KernelSU-Next entegrasyonu basarisiz"; exit 1; }
-
           HEADSHA=$(git -C KernelSU-Next rev-parse HEAD 2>/dev/null || echo unknown)
           echo "KernelSU-Next commit: $HEADSHA"
           [ "$HEADSHA" = "$KSU_REF" ] || { echo "::error::KernelSU-Next sabit commit alinamadi (HEAD=$HEADSHA)"; exit 1; }
           git -C KernelSU-Next log -1 --oneline
           grep -rm1 "define KERNEL_SU_UAPI_VERSION" KernelSU-Next/uapi/ || true
           ls drivers/kernelsu drivers/kernelsu/hook
-
           grep -q 'kernelsu/Kconfig' drivers/Kconfig \
             || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           grep -q 'kernelsu' drivers/Makefile \
@@ -86,12 +76,10 @@ jobs:
 
       - name: Patch KernelSU-Next for 4.14
         run: |
-          # KSYM_NAME_LEN icin kallsyms.h eksik (supercall/dispatch.c)
           D=drivers/kernelsu/supercall/dispatch.c
           if [ -f "$D" ] && ! grep -q "linux/kallsyms.h" "$D"; then
             sed -i '0,/^#include/s//#include <linux\/kallsyms.h>\n#include/' "$D"
           fi
-          # 4.14'te linux/pgtable.h yok
           grep -rl "linux/pgtable.h" drivers/kernelsu/ 2>/dev/null | xargs -r sed -i 's|<linux/pgtable.h>|<asm/pgtable.h>|g'
           grep -n "kallsyms.h" "$D" || true
 
@@ -101,9 +89,7 @@ jobs:
           "$CLANG_BIN" --version | head -1
           test -f "arch/arm64/configs/$DEFCONFIG" || { echo "::error::$DEFCONFIG bulunamadi"; ls arch/arm64/configs | head -50; exit 1; }
           make O=out ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE "$DEFCONFIG"
-
           C="scripts/config --file out/.config"
-          # Samsung korumalari KernelSU ile derlenmez (#error veriyor)
           for o in UH UH_RKP UH_LKMAUTH RKP RKP_CFP RKP_CFP_JOPP RKP_KDP RKP_NS KDP KDP_CRED KDP_NS KDP_TEST SECURITY_DEFEX; do
             $C --disable CONFIG_$o
           done
@@ -117,20 +103,17 @@ jobs:
           $C --disable CONFIG_IKHEADERS
           $C --disable CONFIG_DEBUG_INFO
           make O=out ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE olddefconfig
-
           grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_HAVE_KPROBES|CONFIG_KPROBE_EVENTS" out/.config
           if grep -qE "^CONFIG_(UH|KDP|RKP)=y" out/.config; then
-            echo "::error::UH/KDP/RKP hala acik (baska bir config select ediyor olabilir)"
+            echo "::error::UH/KDP/RKP hala acik"
             grep -E "^CONFIG_(UH|KDP|RKP)" out/.config
             exit 1
           fi
+          # DEFCONFIG'IN KENDISINI GUNCELLE - artik kaynakta kalici olsun
+          cp out/.config arch/arm64/configs/$DEFCONFIG
 
       - name: Prime KernelSU backports
         run: |
-          # KernelSU-Next Kbuild'i, 4.14'te eksik olan path_umount/can_umount'u fs/namespace.c'ye
-          # ve seccomp alanini include/linux/seccomp.h'ye DERLEME SIRASINDA ekliyor. fs/ klasoru
-          # drivers/'tan once derlendigi icin namespace.o yamasiz kaliyor ve link'te
-          # "undefined reference to path_umount" cikiyor. Cozum: yamalari derlemeden ONCE uygula.
           MKP="make O=out ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE"
           $MKP prepare > prime.log 2>&1 || true
           $MKP drivers/kernelsu/ >> prime.log 2>&1 || true
@@ -144,7 +127,6 @@ jobs:
           MK="make O=out ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
           IMG=out/arch/arm64/boot/Image
           CPATH_LIST=""
-
           for round in 1 2 3 4; do
             echo "===== Tur $round ====="
             set +e
@@ -153,8 +135,6 @@ jobs:
             set -e
             tail -n 25 "build-$round.log" | cut -c1-250
             [ -f "$IMG" ] && break
-
-            # Eksik header'lari agacta bul, CPATH ile ekle (komut satiri degismez, tam rebuild olmaz)
             grep -ohE "'[^']+\.h' file not found" "build-$round.log" | sed -E "s/^'(.*)' file not found/\1/" | sort -u > missing.txt
             [ -s missing.txt ] || break
             new=0
@@ -172,10 +152,8 @@ jobs:
             [ "$new" = 1 ] || break
           done
           cat build-*.log | gzip -9 > build.log.gz
-
           if [ ! -f "$IMG" ]; then
             echo "::error::Image uretilemedi."
-            echo "--- ilk hatalar (benzersiz) ---"
             grep -hE "\*\*\* |undefined reference|ld: |: error|fatal error|No rule to make|No such file" build-*.log \
               | sed -E 's#/home/runner/work/[^/]+/[^/]+/##' | awk '!seen[$0]++' | head -n 40 | cut -c1-250
             exit 1
@@ -188,7 +166,6 @@ jobs:
           cp out/arch/arm64/boot/Image anykernel/Image
           cd anykernel
           rm -rf .git .github README.md
-
           sed -i 's/^kernel.string=.*/kernel.string=KernelSU-Next kernel for Galaxy A31/' anykernel.sh
           sed -i 's/^device.name1=.*/device.name1=a31/' anykernel.sh
           sed -i 's/^device.name2=.*/device.name2=a31nsxx/' anykernel.sh
@@ -197,8 +174,26 @@ jobs:
           sed -i 's/^device.name5=.*/device.name5=/' anykernel.sh
           sed -i 's|^BLOCK=.*|BLOCK=/dev/block/by-name/boot;|' anykernel.sh
           sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0;/' anykernel.sh
-
           zip -r9 ../matrixx-kernel-a315f.zip * -x ".git*"
+
+      - name: Commit Patched Source Back To Repo
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # KernelSU-Next klasoru icindeki .git'i temizle, yoksa push bozulur
+          rm -rf KernelSU-Next/.git drivers/kernelsu/.git 2>/dev/null || true
+          # out/, anykernel/, *.log, *.zip, *.gz haric her seyi ekle
+          git add -A
+          git reset -- out/ anykernel/ matrixx-kernel-a315f.zip build.log.gz build-*.log prime.log missing.txt 2>/dev/null || true
+          git status --short | head -100
+          # Degisiklik yoksa bos commit atma
+          if git diff --cached --quiet; then
+            echo "Degisiklik yok, commit atilmadi"
+            exit 0
+          fi
+          git commit -m "chore: bake KernelSU-Next + 4.14 backports into source [skip ci]"
+          git push origin HEAD:${{ github.ref_name }}
 
       - name: Upload Kernel Zip
         uses: actions/upload-artifact@v4
